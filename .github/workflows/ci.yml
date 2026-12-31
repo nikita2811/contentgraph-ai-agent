@@ -18,6 +18,9 @@ on:
 env:
   PYTHON_VERSION: "3.11"
 
+permissions:
+  contents: read
+
 jobs:
   # ─────────────────────────────────────────────────────────
   # 1. Fast unit tests — no API key needed
@@ -39,7 +42,7 @@ jobs:
 
       - name: Run keyword coverage unit tests
         run: |
-          pytest evals/test_rag.py::TestKeywordCoverage -v \
+          python -m pytest evals/test_rag.py::TestKeywordCoverage -v \
             --tb=short \
             --no-header
 
@@ -68,13 +71,11 @@ jobs:
 
       - name: Run evaluation suite
         env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          # Override thresholds for CI (slightly more lenient than prod)
-          FAITHFULNESS_THRESHOLD: "0.65"
-          RELEVANCY_THRESHOLD: "0.65"
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY || secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL_NAME: gemini-3.1-flash-lite
           KEYWORD_THRESHOLD: "0.70"
         run: |
-          pytest evals/test_rag.py -v \
+          python -m pytest evals/test_rag.py -v \
             --tb=short \
             --no-header \
             -p no:warnings \
@@ -92,7 +93,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: scores-latest
-          path: evals/scores_latest.json
+          path: scores_latest.json
+          if-no-files-found: error
 
   # ─────────────────────────────────────────────────────────
   # 3. Regression guard — compare scores to baseline
@@ -101,6 +103,11 @@ jobs:
     name: Regression guard
     runs-on: ubuntu-latest
     needs: eval-suite
+    # Run even if some tests failed, but not if the suite was skipped
+    if: ${{ !cancelled() && needs.eval-suite.result != 'skipped' }}
+    permissions:
+      contents: write
+      pull-requests: write
 
     steps:
       - uses: actions/checkout@v4
@@ -108,25 +115,24 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-          cache: pip
-
-      - name: Install dependencies
-        run: pip install -r requirements.txt
 
       - name: Download scores artifact
         uses: actions/download-artifact@v4
         with:
           name: scores-latest
-          path: evals/
+          path: .
 
       - name: Check for regression
         run: |
           python evals/regression_guard.py \
-            --scores evals/scores_latest.json \
+            --scores scores_latest.json \
             ${{ github.event.inputs.update_baseline == 'true' && '--update-baseline' || '' }}
 
+      # Runs even if the guard reports a drop, so a deliberate new baseline is saved
       - name: Commit updated baseline
         if: >
+          !cancelled() &&
+          needs.eval-suite.result == 'success' &&
           github.event.inputs.update_baseline == 'true' &&
           github.ref == 'refs/heads/main'
         run: |
@@ -137,12 +143,15 @@ jobs:
           git push
 
       - name: Annotate PR with score summary
-        if: github.event_name == 'pull_request'
+        if: >
+          !cancelled() &&
+          github.event_name == 'pull_request' &&
+          hashFiles('scores_latest.json') != ''
         uses: actions/github-script@v7
         with:
           script: |
             const fs = require('fs');
-            const scores = JSON.parse(fs.readFileSync('evals/scores_latest.json', 'utf8'));
+            const scores = JSON.parse(fs.readFileSync('scores_latest.json', 'utf8'));
             const rows = Object.entries(scores)
               .map(([m, s]) => `| ${m} | ${s.mean.toFixed(3)} | ${s.min.toFixed(3)} | ${(s.pass_rate*100).toFixed(0)}% |`)
               .join('\n');
@@ -155,7 +164,7 @@ jobs:
               '',
               '_Scores collected by DeepEval on this PR\'s pipeline output._'
             ].join('\n');
-            github.rest.issues.createComment({
+            await github.rest.issues.createComment({
               issue_number: context.issue.number,
               owner: context.repo.owner,
               repo: context.repo.repo,

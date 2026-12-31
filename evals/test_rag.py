@@ -15,9 +15,13 @@ Setup
         GOOGLE_API_KEY=your-gemini-key
         GEMINI_MODEL_NAME=gemini-3.1-flash-lite
 
+Scores are written to scores_latest.json (see conftest.py). Faithfulness and
+relevancy are gated by regression_guard.py, not by thresholds in this file.
+
 Run locally (from the project root)
 -----------------------------------
     python -m pytest evals/test_rag.py -v
+    python evals/regression_guard.py --scores scores_latest.json
     python -m pytest evals/test_rag.py -v -k TestKeywordCoverage   # no API calls
 
 Run in CI
@@ -37,7 +41,6 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 # Load before importing deepeval so its settings see these values.
 load_dotenv(PROJECT_ROOT / ".env")
 
-from deepeval import assert_test
 from deepeval.metrics import AnswerRelevancyMetric, FaithfulnessMetric
 from deepeval.models import GeminiModel
 from deepeval.test_case import LLMTestCase
@@ -50,9 +53,6 @@ from evals.keyword_coverage import KeywordCoverageMetric
 
 DATASET_PATH = PROJECT_ROOT / "datasets" / "goldens.json"
 
-# Override via environment variables for stricter local runs.
-FAITHFULNESS_THRESHOLD = float(os.getenv("FAITHFULNESS_THRESHOLD", "0.7"))
-RELEVANCY_THRESHOLD = float(os.getenv("RELEVANCY_THRESHOLD", "0.7"))
 KEYWORD_THRESHOLD = float(os.getenv("KEYWORD_THRESHOLD", "0.7"))
 
 JUDGE_MODEL_NAME = os.getenv("GEMINI_MODEL_NAME", "gemini-3.1-flash-lite")
@@ -96,7 +96,6 @@ def judge_model():
 @pytest.fixture(scope="session")
 def faithfulness_metric(judge_model):
     return FaithfulnessMetric(
-        threshold=FAITHFULNESS_THRESHOLD,
         model=judge_model,
         include_reason=True,
     )
@@ -105,7 +104,6 @@ def faithfulness_metric(judge_model):
 @pytest.fixture(scope="session")
 def relevancy_metric(judge_model):
     return AnswerRelevancyMetric(
-        threshold=RELEVANCY_THRESHOLD,
         model=judge_model,
         include_reason=True,
     )
@@ -126,8 +124,9 @@ def test_rag_pipeline(
     faithfulness_metric,
     relevancy_metric,
     keyword_metric,
+    record_score,
 ):
-    """Run the pipeline on one golden and assert all three metrics pass."""
+    """Score one golden. Only keyword coverage can fail the test here."""
     actual_output = run_pipeline(
         input_text=golden["input"],
         retrieval_context=golden["retrieval_context"],
@@ -141,9 +140,17 @@ def test_rag_pipeline(
         metadata={"keywords": golden.get("keywords", [])},
     )
 
-    assert_test(
-        test_case,
-        metrics=[faithfulness_metric, relevancy_metric, keyword_metric],
+    for name, metric in (
+        ("faithfulness", faithfulness_metric),
+        ("answer_relevancy", relevancy_metric),
+        ("keyword_coverage", keyword_metric),
+    ):
+        metric.measure(test_case)
+        record_score(name, metric.score, metric.is_successful())
+        print(f"{name}: {metric.score:.3f}")
+
+    assert keyword_metric.is_successful(), (
+        f"keyword coverage {keyword_metric.score:.3f} is below {KEYWORD_THRESHOLD}"
     )
 
 
