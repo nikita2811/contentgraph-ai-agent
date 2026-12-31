@@ -31,4 +31,4 @@ transformers>=4.40.0
 sentry-sdk>=2,<3
 
 pytest
-deepeval
+deepeval==4.0.4
