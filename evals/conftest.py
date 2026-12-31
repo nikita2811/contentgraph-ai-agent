@@ -1,68 +1,36 @@
-"""
-conftest.py — shared pytest hooks for the eval suite.
-
-After the test session finishes, writes a scores_latest.json summarising
-each metric's mean score, min score, and pass rate across all test cases.
-This file is consumed by regression_guard.py.
-"""
-from __future__ import annotations
-
+"""Collects metric scores and writes scores_latest.json for regression_guard.py."""
 import json
 from collections import defaultdict
 from pathlib import Path
 
 import pytest
 
-SCORES_PATH = Path(__file__).parent / "scores_latest.json"
-
-# Accumulate results keyed by metric name
-_metric_scores: dict[str, list[float]] = defaultdict(list)
-_metric_passed: dict[str, list[bool]] = defaultdict(list)
+SCORES_PATH = Path(__file__).resolve().parent.parent / "scores_latest.json"
+_scores: dict[str, list[tuple[float, bool]]] = defaultdict(list)
 
 
-# ---------------------------------------------------------------------------
-# Hook: capture metric results after each test item
-# ---------------------------------------------------------------------------
-
-def pytest_runtest_logreport(report):
-    """Extract DeepEval metric scores from the test item after it runs."""
-    if report.when != "call":
-        return
-
-    # DeepEval attaches metric results to the test item via the plugin;
-    # they appear in report.user_properties as ("deepeval_metric_<name>", {score, passed})
-    for key, value in (report.user_properties or []):
-        if not key.startswith("deepeval_metric_"):
-            continue
-        metric_name = key[len("deepeval_metric_"):]
-        if isinstance(value, dict):
-            score = value.get("score")
-            passed = value.get("passed")
-            if score is not None:
-                _metric_scores[metric_name].append(float(score))
-            if passed is not None:
-                _metric_passed[metric_name].append(bool(passed))
+def pytest_sessionstart(session):
+    # Never let the guard read scores left over from an earlier run.
+    SCORES_PATH.unlink(missing_ok=True)
 
 
-# ---------------------------------------------------------------------------
-# Hook: write summary after session ends
-# ---------------------------------------------------------------------------
+@pytest.fixture
+def record_score():
+    def record(name: str, score: float, passed: bool) -> None:
+        _scores[name].append((score, passed))
+
+    return record
+
 
 def pytest_sessionfinish(session, exitstatus):
-    if not _metric_scores:
+    if not _scores:
         return
-
-    summary = {}
-    for metric in _metric_scores:
-        scores = _metric_scores[metric]
-        passed = _metric_passed.get(metric, [])
-        summary[metric] = {
-            "mean": round(sum(scores) / len(scores), 4),
-            "min": round(min(scores), 4),
-            "max": round(max(scores), 4),
-            "pass_rate": round(sum(passed) / len(passed), 4) if passed else None,
-            "n": len(scores),
+    summary = {
+        name: {
+            "mean": sum(s for s, _ in rows) / len(rows),
+            "min": min(s for s, _ in rows),
+            "pass_rate": sum(p for _, p in rows) / len(rows),
         }
-
-    SCORES_PATH.write_text(json.dumps(summary, indent=2))
-    print(f"\n[conftest] Scores written to {SCORES_PATH}")
+        for name, rows in _scores.items()
+    }
+    SCORES_PATH.write_text(json.dumps(summary, indent=2), encoding="utf-8")
