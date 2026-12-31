@@ -1,20 +1,28 @@
 """
-DeepEval evaluation suite.
+DeepEval evaluation suite (Gemini judge).
 
 Metrics
 -------
-* FaithfulnessMetric      – output grounded in retrieval context
-* AnswerRelevancyMetric   – output addresses the input question
-* KeywordCoverageMetric   – expected keywords present in output (custom)
+* FaithfulnessMetric      - output grounded in retrieval context
+* AnswerRelevancyMetric   - output addresses the input question
+* KeywordCoverageMetric   - expected keywords present in output (custom)
 
-Run locally
------------
-    export ANTHROPIC_API_KEY=sk-ant-...   # or OPENAI_API_KEY
-    pytest evals/test_rag.py -v
+Setup
+-----
+    python -m pip install google-genai python-dotenv
+
+    .env in the project root:
+        GOOGLE_API_KEY=your-gemini-key
+        GEMINI_MODEL_NAME=gemini-3.1-flash-lite
+
+Run locally (from the project root)
+-----------------------------------
+    python -m pytest evals/test_rag.py -v
+    python -m pytest evals/test_rag.py -v -k TestKeywordCoverage   # no API calls
 
 Run in CI
 ---------
-See .github/workflows/eval-regression.yml
+See .github/workflows/eval-regression.yml (set GOOGLE_API_KEY as a secret).
 """
 from __future__ import annotations
 
@@ -23,9 +31,15 @@ import os
 from pathlib import Path
 
 import pytest
+from dotenv import load_dotenv
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+# Load before importing deepeval so its settings see these values.
+load_dotenv(PROJECT_ROOT / ".env")
+
 from deepeval import assert_test
 from deepeval.metrics import AnswerRelevancyMetric, FaithfulnessMetric
-from deepeval.models import DeepEvalBaseLLM
+from deepeval.models import GeminiModel
 from deepeval.test_case import LLMTestCase
 
 from evals.keyword_coverage import KeywordCoverageMetric
@@ -34,16 +48,14 @@ from evals.keyword_coverage import KeywordCoverageMetric
 # Configuration
 # ---------------------------------------------------------------------------
 
-DATASET_PATH = Path(__file__).parent.parent / "datasets" / "goldens.json"
+DATASET_PATH = PROJECT_ROOT / "datasets" / "goldens.json"
 
-# Thresholds — lower in CI to avoid flakiness from model non-determinism.
 # Override via environment variables for stricter local runs.
 FAITHFULNESS_THRESHOLD = float(os.getenv("FAITHFULNESS_THRESHOLD", "0.7"))
 RELEVANCY_THRESHOLD = float(os.getenv("RELEVANCY_THRESHOLD", "0.7"))
 KEYWORD_THRESHOLD = float(os.getenv("KEYWORD_THRESHOLD", "0.7"))
 
-# Judge model — defaults to gpt-4o; swap to claude if preferred.
-JUDGE_MODEL = os.getenv("DEEPEVAL_JUDGE_MODEL", "gpt-4o")
+JUDGE_MODEL_NAME = os.getenv("GEMINI_MODEL_NAME", "gemini-3.1-flash-lite")
 
 
 # ---------------------------------------------------------------------------
@@ -52,23 +64,12 @@ JUDGE_MODEL = os.getenv("DEEPEVAL_JUDGE_MODEL", "gpt-4o")
 
 def run_pipeline(input_text: str, retrieval_context: list[str]) -> str:
     """
-    Placeholder RAG pipeline.
+    Placeholder: returns the first 600 characters of the retrieval context.
 
-    In production replace this with your real LLM call, e.g.:
-        response = anthropic_client.messages.create(
-            model="claude-sonnet-4-20250514",
-            system="Answer using only the context provided.",
-            messages=[{"role": "user", "content": f"Context: {context}\n\nQuestion: {input_text}"}]
-        )
-        return response.content[0].text
-
-    For the test suite we return the expected output verbatim so all metrics
-    should score high, proving the harness works end-to-end.
+    It ignores the question, so faithfulness should score high but answer
+    relevancy and keyword coverage may fail. Replace it with your real call.
     """
-    # TODO: replace with real pipeline call
-    context_blob = " ".join(retrieval_context)
-    # Naive stub: echo context sentences most relevant to keywords in question
-    return context_blob[:600]
+    return " ".join(retrieval_context)[:600]
 
 
 # ---------------------------------------------------------------------------
@@ -76,28 +77,36 @@ def run_pipeline(input_text: str, retrieval_context: list[str]) -> str:
 # ---------------------------------------------------------------------------
 
 def load_goldens() -> list[dict]:
-    with open(DATASET_PATH) as f:
+    with open(DATASET_PATH, encoding="utf-8") as f:
         return json.load(f)
 
 
 # ---------------------------------------------------------------------------
-# Shared metrics (instantiated once, reused across test cases)
+# Shared fixtures
 # ---------------------------------------------------------------------------
 
 @pytest.fixture(scope="session")
-def faithfulness_metric():
+def judge_model():
+    api_key = os.getenv("GOOGLE_API_KEY")
+    if not api_key:
+        pytest.fail("GOOGLE_API_KEY is not set")
+    return GeminiModel(model=JUDGE_MODEL_NAME, api_key=api_key, temperature=0)
+
+
+@pytest.fixture(scope="session")
+def faithfulness_metric(judge_model):
     return FaithfulnessMetric(
         threshold=FAITHFULNESS_THRESHOLD,
-        model=JUDGE_MODEL,
+        model=judge_model,
         include_reason=True,
     )
 
 
 @pytest.fixture(scope="session")
-def relevancy_metric():
+def relevancy_metric(judge_model):
     return AnswerRelevancyMetric(
         threshold=RELEVANCY_THRESHOLD,
-        model=JUDGE_MODEL,
+        model=judge_model,
         include_reason=True,
     )
 
@@ -118,12 +127,7 @@ def test_rag_pipeline(
     relevancy_metric,
     keyword_metric,
 ):
-    """
-    For each golden:
-      1. Run the pipeline to get actual output.
-      2. Build a DeepEval test case.
-      3. Assert all three metrics pass.
-    """
+    """Run the pipeline on one golden and assert all three metrics pass."""
     actual_output = run_pipeline(
         input_text=golden["input"],
         retrieval_context=golden["retrieval_context"],
@@ -144,11 +148,11 @@ def test_rag_pipeline(
 
 
 # ---------------------------------------------------------------------------
-# Individual metric smoke tests (fast — no LLM judge)
+# Custom metric unit tests (no LLM judge)
 # ---------------------------------------------------------------------------
 
 class TestKeywordCoverage:
-    """Unit tests for the custom metric — no API calls."""
+    """Unit tests for the custom metric - no API calls."""
 
     def _case(self, output: str, keywords: list[str]) -> LLMTestCase:
         return LLMTestCase(
@@ -164,16 +168,17 @@ class TestKeywordCoverage:
         assert metric.is_successful()
         assert metric.score == 1.0
 
-    def test_partial_coverage_passes(self):
-        # 1/3 keywords matched → score 0.33, fails at 0.5 but passes at 0.3
-        metric_strict = KeywordCoverageMetric(threshold=0.5)
+    def test_partial_coverage(self):
+        # 1 of 3 keywords matched, so the score is about 0.33
         case = self._case("Paris is a city.", ["Paris", "capital", "France"])
-        metric_strict.measure(case)
-        assert not metric_strict.is_successful()  # 0.33 < 0.5
 
-        metric_lenient = KeywordCoverageMetric(threshold=0.3)
-        metric_lenient.measure(case)
-        assert metric_lenient.is_successful()  # 0.33 >= 0.3
+        strict = KeywordCoverageMetric(threshold=0.5)
+        strict.measure(case)
+        assert not strict.is_successful()
+
+        lenient = KeywordCoverageMetric(threshold=0.3)
+        lenient.measure(case)
+        assert lenient.is_successful()
 
     def test_zero_coverage_fails(self):
         metric = KeywordCoverageMetric(threshold=0.5)
