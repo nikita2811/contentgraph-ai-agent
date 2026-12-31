@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-SCORES_PATH = Path(__file__).parent / "scores_latest.json"
+SCORES_PATH = Path(__file__).parent / "evals/scores_latest.json"
 
 # Accumulate results keyed by metric name
 _metric_scores: dict[str, list[float]] = defaultdict(list)
