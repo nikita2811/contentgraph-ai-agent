@@ -122,6 +122,16 @@ jobs:
           name: scores-latest
           path: .
 
+      - name: Confirm guard script is in the checkout
+        run: |
+          echo "ref=$GITHUB_REF"
+          git log -1 --oneline
+          if [ ! -f evals/regression_guard.py ]; then
+            echo "::error::evals/regression_guard.py is not in this commit. Similar tracked files:"
+            git ls-files | grep -iE 'regress|g(ua|au)rd' | cat -A || echo "(none)"
+            exit 1
+          fi
+
       - name: Check for regression
         run: |
           python evals/regression_guard.py \
